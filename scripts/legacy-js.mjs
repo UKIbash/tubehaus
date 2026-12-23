@@ -26,13 +26,132 @@ function walk(d, out = []) {
 
 const js = (code, module) => transformSync(code, { loader: "js", target: TARGET, format: module ? "esm" : undefined, legalComments: "inline", charset: "utf8" }).code;
 
+const RAW_TEXT_TAGS = ["textarea", "title", "style", "xmp", "iframe", "noembed", "noframes"];
+
+function findTagEnd(text, from) {
+  let quote = "";
+  for (let i = from; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function findClosingTag(lower, tag, from) {
+  const needle = `</${tag}`;
+  let pos = from;
+  while ((pos = lower.indexOf(needle, pos)) !== -1) {
+    const after = pos + needle.length;
+    const next = lower[after];
+    if (next === ">" || next === "/" || (next !== undefined && /\s/.test(next))) {
+      const end = lower.indexOf(">", after);
+      if (end !== -1) return { start: pos, end };
+    }
+    pos = after;
+  }
+  return null;
+}
+
 function html(text) {
-  return text.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (all, attrs, body) => {
-    if (!body.trim() || /type\s*=\s*["']?(application\/(ld\+)?json|importmap|text\/template)/i.test(attrs)) return all;
-    const module = /type\s*=\s*["']?module/i.test(attrs);
-    // a script's own text can't hold </script>; esbuild keeps it out
-    return `<script${attrs}>${js(body, module).trim()}</script>`;
-  });
+  const lower = text.toLowerCase();
+  let out = "";
+  let i = 0;
+
+  while (i < text.length) {
+    const lt = text.indexOf("<", i);
+    if (lt === -1) {
+      out += text.slice(i);
+      break;
+    }
+    out += text.slice(i, lt);
+
+    if (text.startsWith("<!--", lt)) {
+      let end = text.indexOf("-->", lt + 4);
+      const bangEnd = text.indexOf("--!>", lt + 4);
+      let closeLen = 3;
+      if (bangEnd !== -1 && (end === -1 || bangEnd < end)) {
+        end = bangEnd;
+        closeLen = 4;
+      }
+      if (end === -1) {
+        out += text.slice(lt);
+        break;
+      }
+      out += text.slice(lt, end + closeLen);
+      i = end + closeLen;
+      continue;
+    }
+
+    let rawTag = null;
+    for (const tag of RAW_TEXT_TAGS) {
+      if (lower.startsWith(`<${tag}`, lt)) {
+        const next = lower[lt + 1 + tag.length];
+        if (next === ">" || next === "/" || (next !== undefined && /\s/.test(next))) {
+          rawTag = tag;
+          break;
+        }
+      }
+    }
+    if (rawTag) {
+      const openEnd = findTagEnd(text, lt + 1 + rawTag.length);
+      if (openEnd === -1) {
+        out += text.slice(lt);
+        break;
+      }
+      const close = findClosingTag(lower, rawTag, openEnd + 1);
+      if (!close) {
+        out += text.slice(lt);
+        break;
+      }
+      out += text.slice(lt, close.end + 1);
+      i = close.end + 1;
+      continue;
+    }
+
+    if (lower.startsWith("<script", lt)) {
+      const next = lower[lt + 7];
+      if (next === ">" || next === "/" || (next !== undefined && /\s/.test(next))) {
+        const openEnd = findTagEnd(text, lt + 7);
+        if (openEnd !== -1) {
+          const close = findClosingTag(lower, "script", openEnd + 1);
+          if (close) {
+            const all = text.slice(lt, close.end + 1);
+            const attrs = text.slice(lt + 7, openEnd);
+            const body = text.slice(openEnd + 1, close.start);
+            if (!body.trim() || /type\s*=\s*["']?(application\/(ld\+)?json|importmap|text\/template)/i.test(attrs)) {
+              out += all;
+            } else {
+              const module = /type\s*=\s*["']?module/i.test(attrs);
+              // a script's own text can't hold </script>; esbuild keeps it out
+              out += `<script${attrs}>${js(body, module).trim()}</script>`;
+            }
+            i = close.end + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    if (/[a-z]/.test(lower[lt + 1] || "")) {
+      const tagEnd = findTagEnd(text, lt + 2);
+      if (tagEnd !== -1) {
+        out += text.slice(lt, tagEnd + 1);
+        i = tagEnd + 1;
+        continue;
+      }
+    }
+
+    out += "<";
+    i = lt + 1;
+  }
+
+  return out;
 }
 
 const want = new Map();
