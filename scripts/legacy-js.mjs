@@ -27,20 +27,70 @@ function walk(d, out = []) {
 const js = (code, module) => transformSync(code, { loader: "js", target: TARGET, format: module ? "esm" : undefined, legalComments: "inline", charset: "utf8" }).code;
 
 const RAW_TEXT_TAGS = ["textarea", "title", "style", "xmp", "iframe", "noembed", "noframes"];
+const asciiLower = (s) => s.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+const isHtmlSpace = (ch) => ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f";
+const isTagBoundary = (ch) => ch === ">" || ch === "/" || isHtmlSpace(ch);
 
 function findTagEnd(text, from) {
   let quote = "";
+  let afterEq = false;
+  let inUnquoted = false;
   for (let i = from; i < text.length; i++) {
     const ch = text[i];
     if (quote) {
       if (ch === quote) quote = "";
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
+    } else if (inUnquoted) {
+      if (ch === ">") return i;
+      if (isHtmlSpace(ch)) inUnquoted = false;
+    } else if (afterEq) {
+      if (ch === ">") return i;
+      if (isHtmlSpace(ch)) continue;
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        afterEq = false;
+      } else {
+        inUnquoted = true;
+        afterEq = false;
+      }
     } else if (ch === ">") {
       return i;
+    } else if (ch === "=") {
+      afterEq = true;
     }
   }
   return -1;
+}
+
+function getTypeAttr(attrs) {
+  let i = 0;
+  while (i < attrs.length) {
+    while (i < attrs.length && (isHtmlSpace(attrs[i]) || attrs[i] === "/")) i++;
+    if (i >= attrs.length) break;
+    const nameStart = i;
+    while (i < attrs.length && !isHtmlSpace(attrs[i]) && attrs[i] !== "=" && attrs[i] !== "/") i++;
+    const name = asciiLower(attrs.slice(nameStart, i));
+    while (i < attrs.length && isHtmlSpace(attrs[i])) i++;
+    let val = "";
+    if (attrs[i] === "=") {
+      i++;
+      while (i < attrs.length && isHtmlSpace(attrs[i])) i++;
+      if (attrs[i] === '"' || attrs[i] === "'") {
+        const q = attrs[i++];
+        const valStart = i;
+        while (i < attrs.length && attrs[i] !== q) i++;
+        val = attrs.slice(valStart, i);
+        if (attrs[i] === q) i++;
+      } else {
+        const valStart = i;
+        while (i < attrs.length && !isHtmlSpace(attrs[i])) i++;
+        val = attrs.slice(valStart, i);
+      }
+    }
+    if (name === "type") {
+      return asciiLower(val.replace(/^[ \t\r\n\f]+|[ \t\r\n\f]+$/g, ""));
+    }
+  }
+  return "";
 }
 
 function findClosingTag(lower, tag, from) {
@@ -48,8 +98,7 @@ function findClosingTag(lower, tag, from) {
   let pos = from;
   while ((pos = lower.indexOf(needle, pos)) !== -1) {
     const after = pos + needle.length;
-    const next = lower[after];
-    if (next === ">" || next === "/" || (next !== undefined && /\s/.test(next))) {
+    if (isTagBoundary(lower[after])) {
       const end = lower.indexOf(">", after);
       if (end !== -1) return { start: pos, end };
     }
@@ -59,7 +108,7 @@ function findClosingTag(lower, tag, from) {
 }
 
 function html(text) {
-  const lower = text.toLowerCase();
+  const lower = asciiLower(text);
   let out = "";
   let i = 0;
 
@@ -72,6 +121,16 @@ function html(text) {
     out += text.slice(i, lt);
 
     if (text.startsWith("<!--", lt)) {
+      if (text.startsWith("<!-->", lt)) {
+        out += "<!-->";
+        i = lt + 5;
+        continue;
+      }
+      if (text.startsWith("<!--->", lt)) {
+        out += "<!--->";
+        i = lt + 6;
+        continue;
+      }
       let end = text.indexOf("-->", lt + 4);
       const bangEnd = text.indexOf("--!>", lt + 4);
       let closeLen = 3;
@@ -90,12 +149,9 @@ function html(text) {
 
     let rawTag = null;
     for (const tag of RAW_TEXT_TAGS) {
-      if (lower.startsWith(`<${tag}`, lt)) {
-        const next = lower[lt + 1 + tag.length];
-        if (next === ">" || next === "/" || (next !== undefined && /\s/.test(next))) {
-          rawTag = tag;
-          break;
-        }
+      if (lower.startsWith(`<${tag}`, lt) && isTagBoundary(lower[lt + 1 + tag.length])) {
+        rawTag = tag;
+        break;
       }
     }
     if (rawTag) {
@@ -114,31 +170,30 @@ function html(text) {
       continue;
     }
 
-    if (lower.startsWith("<script", lt)) {
-      const next = lower[lt + 7];
-      if (next === ">" || next === "/" || (next !== undefined && /\s/.test(next))) {
-        const openEnd = findTagEnd(text, lt + 7);
-        if (openEnd !== -1) {
-          const close = findClosingTag(lower, "script", openEnd + 1);
-          if (close) {
-            const all = text.slice(lt, close.end + 1);
-            const attrs = text.slice(lt + 7, openEnd);
-            const body = text.slice(openEnd + 1, close.start);
-            if (!body.trim() || /type\s*=\s*["']?(application\/(ld\+)?json|importmap|text\/template)/i.test(attrs)) {
-              out += all;
-            } else {
-              const module = /type\s*=\s*["']?module/i.test(attrs);
-              // a script's own text can't hold </script>; esbuild keeps it out
-              out += `<script${attrs}>${js(body, module).trim()}</script>`;
-            }
-            i = close.end + 1;
-            continue;
+    if (lower.startsWith("<script", lt) && isTagBoundary(lower[lt + 7])) {
+      const openEnd = findTagEnd(text, lt + 7);
+      if (openEnd !== -1) {
+        const close = findClosingTag(lower, "script", openEnd + 1);
+        if (close) {
+          const all = text.slice(lt, close.end + 1);
+          const attrs = text.slice(lt + 7, openEnd);
+          const body = text.slice(openEnd + 1, close.start);
+          const scriptType = getTypeAttr(attrs);
+          if (!body.trim() || /^(application\/(ld\+)?json|importmap|text\/template)([ \t\r\n\f]*;|$)/.test(scriptType)) {
+            out += all;
+          } else {
+            const module = scriptType === "module";
+            // a script's own text can't hold </script>; esbuild keeps it out
+            out += `<script${attrs}>${js(body, module).trim()}</script>`;
           }
+          i = close.end + 1;
+          continue;
         }
       }
     }
 
-    if (/[a-z]/.test(lower[lt + 1] || "")) {
+    const nextCh = lower[lt + 1];
+    if (nextCh >= "a" && nextCh <= "z") {
       const tagEnd = findTagEnd(text, lt + 2);
       if (tagEnd !== -1) {
         out += text.slice(lt, tagEnd + 1);
